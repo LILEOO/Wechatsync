@@ -545,4 +545,205 @@ describe('JobManager & Two-Phase Scheduler', () => {
     expect(finalJob.progress.cancelled).toBe(1)
     expect(finalJob.completedAt).toBeTruthy()
   })
+
+  it('8. webhook failure after Phase 2 completion does not overwrite completed report or flip status to failed', async () => {
+    const accounts: AccountDescriptor[] = [
+      {
+        id: 'zhihu-main',
+        platform: 'zhihu',
+        displayName: '知乎主号',
+        channel: 'node-cookie',
+        enabled: true,
+        healthStatus: 'healthy',
+      },
+    ]
+    await saveAccountsConfig(tmpDir, accounts)
+
+    const vault = new AccountVault(path.join(tmpDir, 'vault'), vaultKey)
+    await vault.save('zhihu-main', {
+      type: 'cookie',
+      cookies: [{ name: 'z_c0', value: 'valid-token', domain: '.zhihu.com' }],
+      userAgent: 'Mozilla/5.0 Test',
+    })
+
+    await saveSchedulesConfig(tmpDir, [
+      {
+        id: 'webhook-flaky',
+        cron: '0 10 * * *',
+        accounts: ['zhihu-main'],
+        style: 'minimal-tech',
+        mode: 'auto_draft',
+        webhookUrl: 'https://hooks.example.com/down',
+        jitterMinutes: 0,
+        enabled: true,
+      },
+    ])
+
+    const invokeClaude = vi.fn(async () => {
+      const batchId = 'batch-webhook-flaky'
+      const batchDir = path.join(tmpDir, 'batches', batchId)
+      await fs.mkdir(batchDir, { recursive: true })
+      await fs.writeFile(path.join(batchDir, 'art-1.md'), '# Post\n\nBody.', 'utf8')
+      await writeManifestAtomic(path.join(batchDir, 'manifest.json'), {
+        batchId,
+        createdAt: new Date().toISOString(),
+        style: 'minimal-tech',
+        articles: [
+          { articleId: 'art-1', title: 'Post', sourcePath: 'art-1.md', targetAccounts: ['zhihu-main'] },
+        ],
+        dispatches: [],
+      })
+      return { batchId, exitCode: 0 }
+    })
+
+    const dispatcher = new BatchDispatcher({
+      vaultMasterKey: vaultKey,
+      createAdapterImpl: async () =>
+        ({
+          meta: { id: 'zhihu', name: 'Zhihu' },
+          checkAuth: async () => ({ isAuthenticated: true }),
+          publish: async () => ({
+            platform: 'zhihu',
+            success: true,
+            postId: 'draft-ok',
+            postUrl: 'https://zhuanlan.zhihu.com/p/draft-ok/edit',
+            draftOnly: true,
+            timestamp: Date.now(),
+          }),
+        }) as any,
+    })
+
+    const notifyWebhook = vi.fn(async () => {
+      throw new Error('webhook ECONNREFUSED')
+    })
+
+    const result = await runScheduledJob({
+      studioHome: tmpDir,
+      scheduleId: 'webhook-flaky',
+      skipJitter: true,
+      invokeClaude,
+      notifyWebhook,
+      checkHealthImpl: async () => [
+        { accountId: 'zhihu-main', platform: 'zhihu', status: 'healthy', username: 'leo' },
+      ],
+      dispatcher,
+      dispatchSleepImpl: async () => undefined,
+    })
+
+    expect(result.status).toBe('completed')
+    expect(result.draftUrls).toEqual(['https://zhuanlan.zhihu.com/p/draft-ok/edit'])
+    expect(result.webhookError).toContain('webhook ECONNREFUSED')
+
+    const logContent = await fs.readFile(result.logPath, 'utf8')
+    expect(logContent).toContain('- **Status:** `completed`')
+    expect(logContent).toContain('https://zhuanlan.zhihu.com/p/draft-ok/edit')
+    expect(logContent).not.toContain('- **Status:** `failed`')
+  })
+
+  it('9. invokeClaude rejection still writes a Markdown failure report and triggers webhook alert', async () => {
+    await saveAccountsConfig(tmpDir, [
+      {
+        id: 'zhihu-main',
+        platform: 'zhihu',
+        displayName: '知乎主号',
+        channel: 'node-cookie',
+        enabled: true,
+        healthStatus: 'healthy',
+      },
+    ])
+
+    await saveSchedulesConfig(tmpDir, [
+      {
+        id: 'claude-missing',
+        cron: '0 9 * * *',
+        accounts: ['zhihu-main'],
+        mode: 'auto_draft',
+        webhookUrl: 'https://hooks.example.com/alerts',
+        jitterMinutes: 0,
+        enabled: true,
+      },
+    ])
+
+    const invokeClaude = vi.fn(async () => {
+      throw new Error('spawn claude ENOENT')
+    })
+    const notifyWebhook = vi.fn(async () => undefined)
+
+    const result = await runScheduledJob({
+      studioHome: tmpDir,
+      scheduleId: 'claude-missing',
+      skipJitter: true,
+      invokeClaude,
+      notifyWebhook,
+      checkHealthImpl: async () => [
+        { accountId: 'zhihu-main', platform: 'zhihu', status: 'healthy', username: 'leo' },
+      ],
+    })
+
+    expect(result.status).toBe('failed')
+    expect(result.phase1Invoked).toBe(true)
+    expect(result.phase2Invoked).toBe(false)
+    expect(result.error).toContain('spawn claude ENOENT')
+
+    const logContent = await fs.readFile(result.logPath, 'utf8')
+    expect(logContent).toContain('- **Status:** `failed`')
+    expect(logContent).toContain('spawn claude ENOENT')
+
+    expect(notifyWebhook).toHaveBeenCalledTimes(1)
+    expect(notifyWebhook).toHaveBeenCalledWith(
+      'https://hooks.example.com/alerts',
+      expect.objectContaining({
+        event: 'schedule_failed',
+        scheduleId: 'claude-missing',
+        status: 'failed',
+      }),
+    )
+  })
+
+  it('10. syncHostSchedules on darwin unloads and removes stale managed plists when schedules are disabled or deleted', async () => {
+    const launchAgentsDir = path.join(tmpDir, 'mock-launch-agents')
+    await fs.mkdir(launchAgentsDir, { recursive: true })
+
+    // Pre-existing stale managed plists (one disabled, one deleted) + an unrelated third-party plist
+    const staleDisabled = path.join(launchAgentsDir, 'com.wechatsync.content-studio.disabled-job.plist')
+    const staleDeleted = path.join(launchAgentsDir, 'com.wechatsync.content-studio.deleted-job.plist')
+    const unrelated = path.join(launchAgentsDir, 'com.example.other-agent.plist')
+    await fs.writeFile(staleDisabled, '<plist/>', 'utf8')
+    await fs.writeFile(staleDeleted, '<plist/>', 'utf8')
+    await fs.writeFile(unrelated, '<plist/>', 'utf8')
+
+    await saveSchedulesConfig(tmpDir, [
+      { id: 'active-job', cron: '0 9 * * *', jitterMinutes: 25, enabled: true },
+      { id: 'disabled-job', cron: '0 10 * * *', jitterMinutes: 25, enabled: false },
+    ])
+
+    const launchctlCalls: string[][] = []
+    const execFileImpl = vi.fn(async (file: string, args: readonly string[]) => {
+      launchctlCalls.push([file, ...args])
+      return { stdout: '', stderr: '' }
+    })
+
+    const res = await syncHostSchedules(tmpDir, '/usr/local/bin/content-studio', {
+      dryRun: false,
+      platform: 'darwin',
+      launchAgentsDir,
+      execFileImpl,
+    })
+
+    expect(res.applied).toEqual(['active-job'])
+
+    const remaining = (await fs.readdir(launchAgentsDir)).sort()
+    expect(remaining).toEqual([
+      'com.example.other-agent.plist',
+      'com.wechatsync.content-studio.active-job.plist',
+    ])
+
+    expect(launchctlCalls).toContainEqual(['launchctl', 'unload', staleDisabled])
+    expect(launchctlCalls).toContainEqual(['launchctl', 'unload', staleDeleted])
+    expect(launchctlCalls).toContainEqual([
+      'launchctl',
+      'load',
+      path.join(launchAgentsDir, 'com.wechatsync.content-studio.active-job.plist'),
+    ])
+  })
 })

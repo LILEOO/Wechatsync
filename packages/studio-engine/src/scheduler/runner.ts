@@ -21,6 +21,7 @@ import { BatchDispatcher, type BatchExecutionSummary } from '../dispatch/dispatc
 export interface ClaudeInvocationResult {
   batchId: string
   exitCode: number
+  stderr?: string
 }
 
 export interface RunScheduledJobParams {
@@ -51,6 +52,7 @@ export interface ScheduleRunResult {
   dispatchSummary?: BatchExecutionSummary
   draftUrls: string[]
   error?: string
+  webhookError?: string
 }
 
 function defaultSleep(ms: number): Promise<void> {
@@ -74,31 +76,46 @@ async function listBatchDirs(batchesDir: string): Promise<Set<string>> {
   }
 }
 
+const MAX_STDERR_TAIL_BYTES = 4096
+
 async function defaultInvokeClaude(prompt: string, cwd: string): Promise<ClaudeInvocationResult> {
   const batchesDir = path.join(cwd, 'batches')
   const before = await listBatchDirs(batchesDir)
 
-  const { exitCode, stdout } = await new Promise<{ exitCode: number; stdout: string }>(
-    (resolve, reject) => {
-      const child = spawn('claude', ['-p', prompt], {
-        cwd,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      })
+  const { exitCode, stdout, stderr } = await new Promise<{
+    exitCode: number
+    stdout: string
+    stderr: string
+  }>((resolve, reject) => {
+    const child = spawn('claude', ['-p', prompt], {
+      cwd,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: {
+        ...process.env,
+        CONTENT_STUDIO_HOME: cwd,
+      },
+    })
 
-      let out = ''
-      child.stdout?.on('data', (chunk: Buffer | string) => {
-        out += chunk.toString()
-      })
-      child.on('error', reject)
-      child.on('close', (code) => {
-        resolve({ exitCode: code ?? 1, stdout: out })
-      })
-    },
-  )
+    let out = ''
+    let errTail = ''
+    child.stdout?.on('data', (chunk: Buffer | string) => {
+      out += chunk.toString()
+    })
+    child.stderr?.on('data', (chunk: Buffer | string) => {
+      errTail += chunk.toString()
+      if (errTail.length > MAX_STDERR_TAIL_BYTES) {
+        errTail = errTail.slice(-MAX_STDERR_TAIL_BYTES)
+      }
+    })
+    child.on('error', reject)
+    child.on('close', (code) => {
+      resolve({ exitCode: code ?? 1, stdout: out, stderr: errTail.trim() })
+    })
+  })
 
   const match = /BATCH_ID\s*[:=]\s*([a-zA-Z0-9._-]+)/i.exec(stdout)
   if (match?.[1]) {
-    return { batchId: match[1], exitCode }
+    return { batchId: match[1], exitCode, ...(stderr ? { stderr } : {}) }
   }
 
   const after = await listBatchDirs(batchesDir)
@@ -106,25 +123,33 @@ async function defaultInvokeClaude(prompt: string, cwd: string): Promise<ClaudeI
     .filter((name) => !before.has(name))
     .sort()
   const batchId = created[created.length - 1] ?? ''
-  return { batchId, exitCode }
+  return { batchId, exitCode, ...(stderr ? { stderr } : {}) }
 }
 
-async function sendWebhookNotification(
+async function sendWebhookNotificationSafe(
   url: string | undefined,
   payload: unknown,
   notifyWebhook?: (url: string, payload: unknown) => Promise<void>,
   fetchImpl: typeof fetch = fetch,
-): Promise<void> {
-  if (!url) return
-  if (notifyWebhook) {
-    await notifyWebhook(url, payload)
-    return
+): Promise<string | undefined> {
+  if (!url) return undefined
+  try {
+    if (notifyWebhook) {
+      await notifyWebhook(url, payload)
+      return undefined
+    }
+    const res = await fetchImpl(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+    if (!res.ok) {
+      return `Webhook POST to ${url} failed with HTTP ${res.status}`
+    }
+    return undefined
+  } catch (err) {
+    return err instanceof Error ? err.message : String(err)
   }
-  await fetchImpl(url, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(payload),
-  })
 }
 
 function buildPhase1Prompt(params: {
@@ -329,7 +354,7 @@ export async function runScheduledJob(params: RunScheduledJobParams): Promise<Sc
     })
     await writeFileAtomic(logPath, report)
 
-    await sendWebhookNotification(
+    const webhookError = await sendWebhookNotificationSafe(
       schedule.webhookUrl,
       {
         event: 'schedule_skipped_unhealthy',
@@ -354,6 +379,7 @@ export async function runScheduledJob(params: RunScheduledJobParams): Promise<Sc
       healthChecks,
       draftUrls: [],
       error: 'All target accounts are expired or paused_risk_control',
+      ...(webhookError ? { webhookError } : {}),
     }
   }
 
@@ -366,11 +392,56 @@ export async function runScheduledJob(params: RunScheduledJobParams): Promise<Sc
     healthyAccountIds: healthyAccounts.map((a) => a.accountId),
   })
 
-  const claudeResult = await invokeClaude(prompt, paths.root)
+  let claudeResult: ClaudeInvocationResult
+  try {
+    claudeResult = await invokeClaude(prompt, paths.root)
+  } catch (err) {
+    const error = `Phase 1 claude invocation failed: ${err instanceof Error ? err.message : String(err)}`
+    const report = buildMarkdownReport({
+      schedule,
+      mode,
+      status: 'failed',
+      timestamp,
+      healthChecks,
+      draftUrls: [],
+      error,
+    })
+    await writeFileAtomic(logPath, report)
+
+    const webhookError = await sendWebhookNotificationSafe(
+      schedule.webhookUrl,
+      {
+        event: 'schedule_failed',
+        scheduleId: schedule.id,
+        mode,
+        status: 'failed',
+        timestamp,
+        logPath,
+        error,
+      },
+      notifyWebhook,
+      fetchImpl,
+    )
+
+    return {
+      scheduleId: schedule.id,
+      mode,
+      status: 'failed',
+      phase1Invoked: true,
+      phase2Invoked: false,
+      logPath,
+      healthChecks,
+      draftUrls: [],
+      error,
+      ...(webhookError ? { webhookError } : {}),
+    }
+  }
+
   if (claudeResult.exitCode !== 0 || !claudeResult.batchId) {
+    const stderrSuffix = claudeResult.stderr ? `: ${claudeResult.stderr}` : ''
     const error =
       claudeResult.exitCode !== 0
-        ? `Phase 1 claude exited with code ${claudeResult.exitCode}`
+        ? `Phase 1 claude exited with code ${claudeResult.exitCode}${stderrSuffix}`
         : 'Phase 1 claude did not produce a batchId'
     const report = buildMarkdownReport({
       schedule,
@@ -384,7 +455,7 @@ export async function runScheduledJob(params: RunScheduledJobParams): Promise<Sc
     })
     await writeFileAtomic(logPath, report)
 
-    await sendWebhookNotification(
+    const webhookError = await sendWebhookNotificationSafe(
       schedule.webhookUrl,
       {
         event: 'schedule_failed',
@@ -411,6 +482,7 @@ export async function runScheduledJob(params: RunScheduledJobParams): Promise<Sc
       healthChecks,
       draftUrls: [],
       error,
+      ...(webhookError ? { webhookError } : {}),
     }
   }
 
@@ -438,7 +510,7 @@ export async function runScheduledJob(params: RunScheduledJobParams): Promise<Sc
     await writeFileAtomic(logPath, report)
     await updateScheduleLastRun(paths.root, schedule.id, timestamp)
 
-    await sendWebhookNotification(
+    const webhookError = await sendWebhookNotificationSafe(
       schedule.webhookUrl,
       {
         event: 'schedule_completed',
@@ -464,10 +536,13 @@ export async function runScheduledJob(params: RunScheduledJobParams): Promise<Sc
       logPath,
       healthChecks,
       draftUrls: [],
+      ...(webhookError ? { webhookError } : {}),
     }
   }
 
   // Phase 2: Deterministic dispatch via BatchDispatcher
+  let dispatchSummary: BatchExecutionSummary
+  let draftUrls: string[]
   try {
     const plan = await planBatchDistribution({
       studioHome: paths.root,
@@ -480,7 +555,7 @@ export async function runScheduledJob(params: RunScheduledJobParams): Promise<Sc
         fetchImpl,
       })
 
-    const dispatchSummary = await dispatcher.execute({
+    dispatchSummary = await dispatcher.execute({
       studioHome: paths.root,
       batchId,
       plan,
@@ -488,7 +563,7 @@ export async function runScheduledJob(params: RunScheduledJobParams): Promise<Sc
     })
 
     const updatedManifest = await readManifest(manifestPath)
-    const draftUrls = updatedManifest.dispatches
+    draftUrls = updatedManifest.dispatches
       .map((d) => d.postUrl)
       .filter((url): url is string => typeof url === 'string' && url.length > 0)
 
@@ -505,36 +580,6 @@ export async function runScheduledJob(params: RunScheduledJobParams): Promise<Sc
     })
     await writeFileAtomic(logPath, report)
     await updateScheduleLastRun(paths.root, schedule.id, timestamp)
-
-    await sendWebhookNotification(
-      schedule.webhookUrl,
-      {
-        event: 'schedule_completed',
-        scheduleId: schedule.id,
-        mode,
-        status: 'completed',
-        batchId,
-        timestamp,
-        logPath,
-        summary: dispatchSummary,
-        draftUrls,
-      },
-      notifyWebhook,
-      fetchImpl,
-    )
-
-    return {
-      scheduleId: schedule.id,
-      mode,
-      status: 'completed',
-      phase1Invoked: true,
-      phase2Invoked: true,
-      batchId,
-      logPath,
-      healthChecks,
-      dispatchSummary,
-      draftUrls,
-    }
   } catch (err) {
     const error = err instanceof Error ? err.message : String(err)
     let manifest: BatchManifest | null = null
@@ -557,7 +602,7 @@ export async function runScheduledJob(params: RunScheduledJobParams): Promise<Sc
     })
     await writeFileAtomic(logPath, report)
 
-    await sendWebhookNotification(
+    const webhookError = await sendWebhookNotificationSafe(
       schedule.webhookUrl,
       {
         event: 'schedule_failed',
@@ -584,6 +629,40 @@ export async function runScheduledJob(params: RunScheduledJobParams): Promise<Sc
       healthChecks,
       draftUrls: [],
       error,
+      ...(webhookError ? { webhookError } : {}),
     }
+  }
+
+  // Deliver completion webhook outside Phase 2 try/catch so notification failures
+  // never overwrite an already-completed run report or flip status to failed.
+  const webhookError = await sendWebhookNotificationSafe(
+    schedule.webhookUrl,
+    {
+      event: 'schedule_completed',
+      scheduleId: schedule.id,
+      mode,
+      status: 'completed',
+      batchId,
+      timestamp,
+      logPath,
+      summary: dispatchSummary,
+      draftUrls,
+    },
+    notifyWebhook,
+    fetchImpl,
+  )
+
+  return {
+    scheduleId: schedule.id,
+    mode,
+    status: 'completed',
+    phase1Invoked: true,
+    phase2Invoked: true,
+    batchId,
+    logPath,
+    healthChecks,
+    dispatchSummary,
+    draftUrls,
+    ...(webhookError ? { webhookError } : {}),
   }
 }

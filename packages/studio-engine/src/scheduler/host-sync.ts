@@ -275,7 +275,11 @@ async function writeHostCrontab(content: string): Promise<void> {
 export interface SyncHostSchedulesOptions {
   dryRun?: boolean
   platform?: NodeJS.Platform
+  launchAgentsDir?: string
+  execFileImpl?: (file: string, args: readonly string[]) => Promise<{ stdout: string; stderr: string }>
 }
+
+const LAUNCHD_LABEL_PREFIX = 'com.wechatsync.content-studio.'
 
 export async function syncHostSchedules(
   studioHome: string,
@@ -287,11 +291,12 @@ export async function syncHostSchedules(
   const enabledSchedules = schedules.filter((s) => s.enabled)
   const platform = options.platform ?? process.platform
   const dryRun = options.dryRun ?? false
+  const runExecFile = options.execFileImpl ?? execFileAsync
 
   if (platform === 'darwin') {
     const renderedEntries = enabledSchedules.map((schedule) => ({
       schedule,
-      label: `com.wechatsync.content-studio.${sanitizeLabelSegment(schedule.id)}`,
+      label: `${LAUNCHD_LABEL_PREFIX}${sanitizeLabelSegment(schedule.id)}`,
       xml: renderLaunchdPlist(schedule, cliBinPath, resolvedHome),
     }))
 
@@ -303,15 +308,31 @@ export async function syncHostSchedules(
       return { applied: [], preview }
     }
 
-    const launchAgentsDir = path.join(os.homedir(), 'Library', 'LaunchAgents')
+    const launchAgentsDir =
+      options.launchAgentsDir ?? path.join(os.homedir(), 'Library', 'LaunchAgents')
     await fs.mkdir(launchAgentsDir, { recursive: true })
+
+    // Unload and remove stale managed plists for disabled or deleted schedules
+    const expectedFilenames = new Set(renderedEntries.map((entry) => `${entry.label}.plist`))
+    const existingFiles = await fs.readdir(launchAgentsDir)
+    for (const file of existingFiles) {
+      if (
+        file.startsWith(LAUNCHD_LABEL_PREFIX) &&
+        file.endsWith('.plist') &&
+        !expectedFilenames.has(file)
+      ) {
+        const stalePath = path.join(launchAgentsDir, file)
+        await runExecFile('launchctl', ['unload', stalePath]).catch(() => undefined)
+        await fs.rm(stalePath, { force: true })
+      }
+    }
 
     const applied: string[] = []
     for (const entry of renderedEntries) {
       const plistPath = path.join(launchAgentsDir, `${entry.label}.plist`)
       await writeFileAtomic(plistPath, entry.xml)
-      await execFileAsync('launchctl', ['unload', plistPath]).catch(() => undefined)
-      await execFileAsync('launchctl', ['load', plistPath])
+      await runExecFile('launchctl', ['unload', plistPath]).catch(() => undefined)
+      await runExecFile('launchctl', ['load', plistPath])
       applied.push(entry.schedule.id)
     }
 
