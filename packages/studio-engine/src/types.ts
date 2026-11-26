@@ -89,12 +89,20 @@ export const RoutingPresetSchema = z.object({
 })
 export type RoutingPreset = z.infer<typeof RoutingPresetSchema>
 
+export const ScheduleModeSchema = z.enum(['generate_only', 'auto_draft'])
+export type ScheduleMode = z.infer<typeof ScheduleModeSchema>
+
 export const ScheduleConfigSchema = z.object({
   id: z.string().min(1),
+  name: z.string().optional(),
   cron: z.string().min(1),
   preset: z.string().optional(),
   accounts: z.array(z.string().min(1)).optional(),
   style: z.string().optional(),
+  mode: ScheduleModeSchema.optional(),
+  topicPrompt: z.string().optional(),
+  articleCount: z.number().int().positive().optional(),
+  webhookUrl: z.string().optional(),
   jitterMinutes: z.number().int().min(0).max(1440).default(25),
   enabled: z.boolean().default(true),
   lastRunAt: z.string().optional(),
