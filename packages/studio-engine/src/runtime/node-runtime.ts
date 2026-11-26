@@ -130,6 +130,7 @@ function parseSetCookieHeader(
   if (!name) return null
 
   let domain = requestUrl.hostname.toLowerCase()
+  let explicitDomain: string | undefined
   let cookiePath = '/'
   let secure = false
   let httpOnly = false
@@ -145,7 +146,7 @@ function parseSetCookieHeader(
     switch (attrName) {
       case 'domain':
         if (attrVal) {
-          domain = attrVal.toLowerCase()
+          explicitDomain = attrVal.toLowerCase()
         }
         break
       case 'path':
@@ -186,6 +187,22 @@ function parseSetCookieHeader(
       default:
         break
     }
+  }
+
+  if (explicitDomain !== undefined) {
+    const normalizedExplicit = normalizeDomainForKey(explicitDomain)
+    const labels = normalizedExplicit.split('.')
+    const isSingleLabel = labels.length < 2
+    const hasEmptyLabel = labels.some((label) => label.length === 0)
+    if (
+      !normalizedExplicit ||
+      isSingleLabel ||
+      hasEmptyLabel ||
+      !matchesDomain(normalizedExplicit, requestUrl.hostname)
+    ) {
+      return null
+    }
+    domain = explicitDomain
   }
 
   return {
@@ -381,13 +398,29 @@ export class NodeRuntime implements RuntimeInterface {
 
     try {
       const response = await fetchFn(url, requestInit)
-      await this.captureSetCookies(response, parsedUrl)
+      let effectiveUrl = parsedUrl
+      if (response.url) {
+        try {
+          effectiveUrl = new URL(response.url)
+        } catch {
+          effectiveUrl = parsedUrl
+        }
+      }
+      await this.captureSetCookies(response, effectiveUrl)
       return response
     } finally {
       clearTimeout(timeoutHandle)
       if (callerSignal && onCallerAbort) {
         callerSignal.removeEventListener('abort', onCallerAbort)
       }
+    }
+  }
+
+  async close(): Promise<void> {
+    if (this.proxyAgent) {
+      const agent = this.proxyAgent
+      this.proxyAgent = undefined
+      await agent.close()
     }
   }
 

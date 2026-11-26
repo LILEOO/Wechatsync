@@ -331,4 +331,52 @@ describe('NodeRuntime & adapter-factory', () => {
     await expect(createNodeAdapter('zip-download', runtime)).rejects.toThrow(/unsupported/i)
     await expect(createNodeAdapter('nonexistent-platform', runtime)).rejects.toThrow(/unsupported/i)
   })
+
+  it('rejects cross-domain and single-label Set-Cookie attributes, attributes redirects via response.url, and supports close()', async () => {
+    const onCookiesUpdated = vi.fn()
+
+    const fetchMock: typeof fetch = vi.fn(async (input) => {
+      const url = String(input)
+      if (url.includes('cdn.thirdparty.net')) {
+        return createMockResponse('image-bytes', {
+          setCookies: [
+            'z_c0=hijacked; Domain=.zhihu.com; Path=/',
+            'evil_tld=1; Domain=.com; Path=/',
+            'evil_single=1; Domain=com; Path=/',
+          ],
+        })
+      }
+      const redirectedRes = createMockResponse('{}', {
+        setCookies: ['redir_tok=ok; Path=/'],
+      })
+      Object.defineProperty(redirectedRes, 'url', {
+        value: 'https://zhuanlan.zhihu.com/p/123',
+      })
+      return redirectedRes
+    })
+
+    const runtime = new NodeRuntime({
+      accountId: 'acct-sec',
+      userAgent: 'UA-Sec',
+      cookies: [{ name: 'z_c0', value: 'legit-token', domain: '.zhihu.com', path: '/' }],
+      onCookiesUpdated,
+      fetchImpl: fetchMock,
+    })
+
+    // Third-party CDN cannot overwrite .zhihu.com or set single-label TLD cookies
+    await runtime.fetch('https://cdn.thirdparty.net/assets/cover.png')
+    expect(await runtime.getCookie('zhihu.com', 'z_c0')).toBe('legit-token')
+    expect(runtime.exportCookies().map((c) => c.name)).toEqual(['z_c0'])
+    expect(onCookiesUpdated).not.toHaveBeenCalled()
+
+    // Redirected response attributes Set-Cookie to response.url host
+    await runtime.fetch('https://short.example.com/go')
+    expect(await runtime.getCookie('zhuanlan.zhihu.com', 'redir_tok')).toBe('ok')
+    expect(await runtime.getCookie('short.example.com', 'redir_tok')).toBeNull()
+    expect(onCookiesUpdated).toHaveBeenCalledTimes(1)
+
+    // close() is safe and idempotent
+    await expect(runtime.close()).resolves.toBeUndefined()
+    await expect(runtime.close()).resolves.toBeUndefined()
+  })
 })
