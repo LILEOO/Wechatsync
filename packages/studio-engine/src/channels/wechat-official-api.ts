@@ -70,6 +70,15 @@ function assertWechatResponse(data: WechatApiResponse, context: string): void {
   }
 }
 
+function sanitizeUrlForError(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl)
+    return `${parsed.origin}${parsed.pathname}`
+  } catch {
+    return rawUrl.split('?', 1)[0]
+  }
+}
+
 function replaceImageSrcInHtml(html: string, rawSrc: string, uploadedUrl: string): string {
   const escapedAmp = rawSrc.replace(/&/g, '&amp;')
   let result = html
@@ -114,7 +123,9 @@ export class WechatOfficialApiChannel {
 
     const response = await fetchFn(url, requestInit)
     if (!response.ok) {
-      throw new Error(`WeChat HTTP request failed (${response.status} ${response.statusText}) for ${url}`)
+      throw new Error(
+        `WeChat HTTP request failed (${response.status} ${response.statusText}) for ${sanitizeUrlForError(url)}`,
+      )
     }
     return response
   }

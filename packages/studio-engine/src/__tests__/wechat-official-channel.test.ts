@@ -349,4 +349,62 @@ describe('CoverPoolResolver & WechatOfficialApiChannel', () => {
     expect(draftResult.error).toContain('mp.weixin.qq.com')
     expect(draftResult.error).toMatch(/whitelist/i)
   })
+
+  it('redacts appSecret and access_token from non-2xx HTTP error messages', async () => {
+    const studioHome = await createTempDir('studio-wx-redact-')
+    const paths = await ensureStudioWorkspace(studioHome)
+    await writeDummyImage(path.join(paths.defaultCoversDir, 'cover.jpg'))
+
+    const secretValue = 'super_secret_app_key_98765'
+    const tokenValue = 'live_access_token_xyz987'
+
+    // Case 1: non-2xx on token endpoint must not leak appSecret
+    const tokenFailFetch = vi.fn(async () => {
+      return new Response('Bad Gateway', { status: 502, statusText: 'Bad Gateway' })
+    })
+    const channelTokenFail = new WechatOfficialApiChannel({
+      account: makeAccount(),
+      appId: 'wx_app_123',
+      appSecret: secretValue,
+      coverResolver: new CoverPoolResolver(paths),
+      fetchImpl: tokenFailFetch as unknown as typeof fetch,
+    })
+
+    const auth = await channelTokenFail.checkAuth()
+    expect(auth.isAuthenticated).toBe(false)
+    expect(auth.error).toContain('502')
+    expect(auth.error).toContain('https://api.weixin.qq.com/cgi-bin/token')
+    expect(auth.error).not.toContain(secretValue)
+    expect(auth.error).not.toContain('secret=')
+
+    // Case 2: non-2xx on material/draft API must not leak access_token
+    const apiFailFetch = vi.fn(async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.startsWith('https://api.weixin.qq.com/cgi-bin/token')) {
+        return new Response(
+          JSON.stringify({ access_token: tokenValue, expires_in: 7200 }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      return new Response('Service Unavailable', { status: 503, statusText: 'Service Unavailable' })
+    })
+    const channelApiFail = new WechatOfficialApiChannel({
+      account: makeAccount(),
+      appId: 'wx_app_123',
+      appSecret: secretValue,
+      coverResolver: new CoverPoolResolver(paths),
+      fetchImpl: apiFailFetch as unknown as typeof fetch,
+    })
+
+    const draftResult = await channelApiFail.publishDraft(
+      { title: 'Server Down', markdown: 'Hello world' },
+      {},
+    )
+    expect(draftResult.success).toBe(false)
+    expect(draftResult.error).toContain('503')
+    expect(draftResult.error).toContain('https://api.weixin.qq.com/cgi-bin/material/add_material')
+    expect(draftResult.error).not.toContain(tokenValue)
+    expect(draftResult.error).not.toContain('access_token=')
+    expect(draftResult.error).not.toContain(secretValue)
+  })
 })
