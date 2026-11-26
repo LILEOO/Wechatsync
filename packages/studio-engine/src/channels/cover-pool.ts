@@ -1,10 +1,11 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import type { StudioPaths } from '../types'
-import { getStudioPaths, writeFileAtomic } from '../workspace'
+import { getStudioPaths, withFileLock, writeFileAtomic } from '../workspace'
 
 const SUPPORTED_COVER_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.webp'])
 const ARTICLE_COVER_CANDIDATES = ['cover.png', 'cover.jpg', 'cover.jpeg', 'cover.webp']
+const COVER_CURSOR_LOCK_TIMEOUT_MS = 15_000
 
 export interface ResolveCoverParams {
   articleDir?: string
@@ -144,17 +145,27 @@ export class CoverPoolResolver {
         continue
       }
 
-      const cursors = await this.readCursors()
-      const current = cursors[dir] ?? 0
-      const index = current % images.length
-      const selected = images[index]
-
-      if (!params.peekOnly) {
-        cursors[dir] = (index + 1) % images.length
-        await writeFileAtomic(this.cursorFilePath, `${JSON.stringify(cursors, null, 2)}\n`)
+      if (params.peekOnly) {
+        const cursors = await this.readCursors()
+        const current = cursors[dir] ?? 0
+        const index = current % images.length
+        return images[index]
       }
 
-      return selected
+      return withFileLock(
+        this.paths.locksDir,
+        '_state_covers',
+        async () => {
+          const cursors = await this.readCursors()
+          const current = cursors[dir] ?? 0
+          const index = current % images.length
+          const selected = images[index]
+          cursors[dir] = (index + 1) % images.length
+          await writeFileAtomic(this.cursorFilePath, `${JSON.stringify(cursors, null, 2)}\n`)
+          return selected
+        },
+        { timeoutMs: COVER_CURSOR_LOCK_TIMEOUT_MS },
+      )
     }
 
     throw new Error(

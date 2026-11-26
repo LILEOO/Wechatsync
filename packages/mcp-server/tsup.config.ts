@@ -5,7 +5,9 @@ export default defineConfig([
   {
     entry: ['src/index.ts'],
     format: ['esm'],
+    platform: 'node',
     target: 'node18',
+    noExternal: ['@wechatsync/core'],
     outDir: 'dist',
     clean: true,
     sourcemap: true,
@@ -18,7 +20,9 @@ export default defineConfig([
   {
     entry: ['src/exports.ts'],
     format: ['esm'],
+    platform: 'node',
     target: 'node18',
+    noExternal: ['@wechatsync/core'],
     outDir: 'dist',
     sourcemap: true,
     dts: true,

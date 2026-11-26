@@ -876,4 +876,227 @@ describe('RiskControlStore, Planner & BatchDispatcher', () => {
     expect(lockData.pid).toBe(process.pid)
     await release()
   })
+
+  it('12. node-cookie channel strips YAML front matter, converts local relative images to data URIs, and populates article.html', async () => {
+    const accounts: AccountDescriptor[] = [
+      {
+        id: 'zhihu-html',
+        platform: 'zhihu',
+        displayName: '知乎图文号',
+        channel: 'node-cookie',
+        enabled: true,
+        healthStatus: 'healthy',
+        footerMarkdown: '---\n尾注内容',
+      },
+    ]
+    await saveAccountsConfig(tmpDir, accounts)
+    await writeFileAtomic(
+      path.join(tmpDir, 'config', 'risk-control.yaml'),
+      'minDelayMs: 0\nmaxDelayMs: 0\n',
+    )
+
+    const vault = new AccountVault(path.join(tmpDir, 'vault'), MASTER_KEY)
+    await vault.save('zhihu-html', {
+      type: 'cookie',
+      cookies: [{ name: 'z_c0', value: 'valid', domain: '.zhihu.com' }],
+      userAgent: 'UA-Html',
+    })
+
+    const markdownWithFrontmatterAndImg = [
+      '---',
+      'title: Frontmatter Title',
+      'tags: [ai, studio]',
+      '---',
+      '# Real Heading',
+      '',
+      '![Diagram](./images/diagram.png)',
+      '',
+      'Body paragraph.',
+    ].join('\n')
+
+    const { batchDir } = await writeBatchFixture(tmpDir, 'batch-html', [
+      { articleId: 'art-1', title: 'HTML Test', markdown: markdownWithFrontmatterAndImg },
+    ])
+
+    const imgBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+    const imgPath = path.join(batchDir, 'articles', 'images', 'diagram.png')
+    await fs.mkdir(path.dirname(imgPath), { recursive: true })
+    await fs.writeFile(imgPath, imgBytes)
+
+    const plan = await planBatchDistribution({
+      studioHome: tmpDir,
+      batchId: 'batch-html',
+      routingOverrides: { 'art-1': ['zhihu-html'] },
+    })
+
+    let capturedArticle: Article | undefined
+    const dispatcher = new BatchDispatcher({
+      vaultMasterKey: MASTER_KEY,
+      createAdapterImpl: async (platform) =>
+        ({
+          meta: { id: platform, name: platform, icon: '', homepage: '', capabilities: ['draft'] },
+          init: async () => undefined,
+          checkAuth: async () => ({ isAuthenticated: true }),
+          publish: async (article: Article): Promise<SyncResult> => {
+            capturedArticle = article
+            return {
+              platform,
+              success: true,
+              postId: 'html-post-1',
+              draftOnly: true,
+              timestamp: Date.now(),
+            }
+          },
+        }) as PlatformAdapter,
+    })
+
+    const summary = await dispatcher.execute({
+      studioHome: tmpDir,
+      batchId: 'batch-html',
+      plan,
+      sleepImpl: async () => undefined,
+    })
+
+    expect(summary.synced).toBe(1)
+    expect(capturedArticle).toBeDefined()
+    const expectedDataUri = `data:image/png;base64,${imgBytes.toString('base64')}`
+    expect(capturedArticle!.markdown).not.toContain('Frontmatter Title')
+    expect(capturedArticle!.markdown).toContain(expectedDataUri)
+    expect(capturedArticle!.markdown).toContain('尾注内容')
+    expect(capturedArticle!.html).toBeTruthy()
+    expect(capturedArticle!.html).not.toContain('Frontmatter Title')
+    expect(capturedArticle!.html).toContain('<h1>Real Heading</h1>')
+    expect(capturedArticle!.html).toContain(`src="${expectedDataUri}"`)
+    expect(capturedArticle!.html).toContain('尾注内容')
+  })
+
+  it('13. node-cookie adapter throwing SyntaxError after NodeRuntime observes HTTP 403 immediately trips paused_risk_control with 0 retries', async () => {
+    const accounts: AccountDescriptor[] = [
+      {
+        id: 'zhihu-403-html',
+        platform: 'zhihu',
+        displayName: '知乎HTML拦截号',
+        channel: 'node-cookie',
+        enabled: true,
+        healthStatus: 'healthy',
+      },
+    ]
+    await saveAccountsConfig(tmpDir, accounts)
+    await writeFileAtomic(
+      path.join(tmpDir, 'config', 'risk-control.yaml'),
+      'minDelayMs: 0\nmaxDelayMs: 0\nmaxRetries: 3\n',
+    )
+
+    const vault = new AccountVault(path.join(tmpDir, 'vault'), MASTER_KEY)
+    await vault.save('zhihu-403-html', {
+      type: 'cookie',
+      cookies: [{ name: 'z_c0', value: 'blocked', domain: '.zhihu.com' }],
+      userAgent: 'UA-403',
+    })
+
+    await writeBatchFixture(tmpDir, 'batch-403-syntax', [
+      { articleId: 'art-1', title: 'Art 1', markdown: '# Blocked' },
+    ])
+
+    const plan = await planBatchDistribution({
+      studioHome: tmpDir,
+      batchId: 'batch-403-syntax',
+      routingOverrides: { 'art-1': ['zhihu-403-html'] },
+    })
+
+    let publishAttempts = 0
+    const mockFetch = vi.fn(async () => {
+      return new Response('<html><body>Access Denied</body></html>', {
+        status: 403,
+        headers: { 'Content-Type': 'text/html' },
+      })
+    }) as unknown as typeof fetch
+
+    const dispatcher = new BatchDispatcher({
+      vaultMasterKey: MASTER_KEY,
+      fetchImpl: mockFetch,
+      createAdapterImpl: async (platform, runtime) =>
+        ({
+          meta: { id: platform, name: platform, icon: '', homepage: '', capabilities: ['draft'] },
+          init: async () => undefined,
+          checkAuth: async () => ({ isAuthenticated: true }),
+          publish: async (): Promise<SyncResult> => {
+            publishAttempts++
+            const res = await runtime.fetch('https://zhuanlan.zhihu.com/api/articles/drafts', {
+              method: 'POST',
+            })
+            // Adapter blindly parses HTML 403 response as JSON -> SyntaxError
+            await res.json()
+            return {
+              platform,
+              success: true,
+              timestamp: Date.now(),
+            }
+          },
+        }) as PlatformAdapter,
+    })
+
+    const summary = await dispatcher.execute({
+      studioHome: tmpDir,
+      batchId: 'batch-403-syntax',
+      plan,
+      sleepImpl: async () => undefined,
+    })
+
+    expect(publishAttempts).toBe(1)
+    expect(summary.failed).toBe(1)
+    expect(summary.pausedAccounts).toContain('zhihu-403-html')
+
+    const riskStore = new RiskControlStore(tmpDir)
+    const state = await riskStore.getAccountState('zhihu-403-html')
+    expect(state.status).toBe('paused_risk_control')
+    expect(state.reason).toContain('403')
+  })
+
+  it('14. checkAccountsHealth clears stale expired state when credentials recover and rejects unsafe batchId traversal', async () => {
+    const accounts: AccountDescriptor[] = [
+      {
+        id: 'wx-recover',
+        platform: 'weixin',
+        displayName: '恢复号',
+        channel: 'wechat-official-api',
+        enabled: true,
+        healthStatus: 'healthy',
+      },
+    ]
+    await saveAccountsConfig(tmpDir, accounts)
+
+    const vault = new AccountVault(path.join(tmpDir, 'vault'), MASTER_KEY)
+    await vault.save('wx-recover', {
+      type: 'official-api',
+      appId: 'wx-id',
+      appSecret: 'wx-secret',
+    })
+
+    const riskStore = new RiskControlStore(tmpDir)
+    await riskStore.markExpired('wx-recover', 'Old expired token')
+    expect((await riskStore.getAccountState('wx-recover')).status).toBe('expired')
+
+    const mockFetch = vi.fn(async () => {
+      return new Response(JSON.stringify({ access_token: 'fresh-token', expires_in: 7200 }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    }) as unknown as typeof fetch
+
+    const results = await checkAccountsHealth(tmpDir, ['wx-recover'], {
+      vaultMasterKey: MASTER_KEY,
+      fetchImpl: mockFetch,
+    })
+    expect(results[0]?.status).toBe('healthy')
+    expect((await riskStore.getAccountState('wx-recover')).status).toBe('healthy')
+
+    // Path traversal batchId must be rejected by planner
+    await expect(
+      planBatchDistribution({ studioHome: tmpDir, batchId: '../escape' }),
+    ).rejects.toThrow(/Invalid batchId/)
+    await expect(
+      planBatchDistribution({ studioHome: tmpDir, batchId: '..' }),
+    ).rejects.toThrow(/Invalid batchId/)
+  })
 })

@@ -18,6 +18,162 @@ import {
   type StudioPaths,
 } from './types'
 
+const SAFE_BATCH_ID_PATTERN = /^[a-zA-Z0-9._-]+$/
+const SAFE_LOCK_KEY_PATTERN = /^[a-zA-Z0-9._-]+$/
+const DEFAULT_CORRUPT_LOCK_GRACE_MS = 2000
+
+export interface FileLockOptions {
+  timeoutMs?: number
+  pollIntervalMs?: number
+  corruptLockGraceMs?: number
+}
+
+export function assertSafeBatchId(batchId: string): string {
+  if (
+    typeof batchId !== 'string' ||
+    batchId.length === 0 ||
+    batchId === '.' ||
+    batchId === '..' ||
+    !SAFE_BATCH_ID_PATTERN.test(batchId)
+  ) {
+    throw new Error(
+      `Invalid batchId "${batchId}": must match /^[a-zA-Z0-9._-]+$/ and not be "." or ".."`,
+    )
+  }
+  return batchId
+}
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return false
+  }
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code
+    if (code === 'ESRCH') {
+      return false
+    }
+    return true
+  }
+}
+
+export async function acquireFileLock(
+  locksDir: string,
+  lockKey: string,
+  options: FileLockOptions = {},
+): Promise<() => Promise<void>> {
+  if (!lockKey || !SAFE_LOCK_KEY_PATTERN.test(lockKey) || lockKey === '.' || lockKey === '..') {
+    throw new Error(`Invalid lock key: "${lockKey}"`)
+  }
+
+  await fs.mkdir(locksDir, { recursive: true })
+  const lockPath = path.join(locksDir, `${lockKey}.lock`)
+  const timeoutMs = options.timeoutMs ?? 15_000
+  const pollIntervalMs = options.pollIntervalMs ?? 25
+  const corruptLockGraceMs = options.corruptLockGraceMs ?? DEFAULT_CORRUPT_LOCK_GRACE_MS
+  const deadline = Date.now() + timeoutMs
+
+  while (true) {
+    try {
+      const handle = await fs.open(lockPath, 'wx')
+      try {
+        const payload = JSON.stringify({
+          pid: process.pid,
+          createdAt: new Date().toISOString(),
+        })
+        await handle.writeFile(`${payload}\n`, 'utf8')
+      } finally {
+        await handle.close()
+      }
+
+      let released = false
+      return async () => {
+        if (released) return
+        released = true
+        await fs.unlink(lockPath).catch((err) => {
+          if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+            throw err
+          }
+        })
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') {
+        throw err
+      }
+
+      let holderPid: number | null = null
+      try {
+        const raw = await fs.readFile(lockPath, 'utf8')
+        const parsed = JSON.parse(raw) as { pid?: unknown }
+        if (typeof parsed.pid === 'number' && Number.isInteger(parsed.pid)) {
+          holderPid = parsed.pid
+        }
+      } catch {
+        holderPid = null
+      }
+
+      if (holderPid === null) {
+        // Guard against TOCTOU race where a concurrent creator opened the lock
+        // file with O_EXCL and hasn't finished writing its PID JSON yet.
+        let ageMs = Infinity
+        try {
+          const stat = await fs.stat(lockPath)
+          ageMs = Date.now() - stat.mtimeMs
+        } catch (statErr) {
+          if ((statErr as NodeJS.ErrnoException).code === 'ENOENT') {
+            continue
+          }
+          throw statErr
+        }
+
+        if (ageMs >= corruptLockGraceMs) {
+          await fs.unlink(lockPath).catch(() => undefined)
+          continue
+        }
+
+        if (Date.now() >= deadline) {
+          throw new Error(
+            `Lock for "${lockKey}" is currently being initialized (${lockPath})`,
+          )
+        }
+
+        await new Promise((resolve) => setTimeout(resolve, pollIntervalMs))
+        continue
+      }
+
+      // Reclaim stale lock file whose holder PID is no longer alive
+      if (!isProcessAlive(holderPid)) {
+        await fs.unlink(lockPath).catch(() => undefined)
+        continue
+      }
+
+      if (Date.now() >= deadline) {
+        throw new Error(
+          `Lock for "${lockKey}" is currently held by active process PID ${holderPid} (${lockPath})`,
+        )
+      }
+
+      await new Promise((resolve) => setTimeout(resolve, pollIntervalMs))
+    }
+  }
+}
+
+export async function withFileLock<T>(
+  locksDir: string,
+  lockKey: string,
+  fn: () => Promise<T>,
+  options: FileLockOptions = {},
+): Promise<T> {
+  const release = await acquireFileLock(locksDir, lockKey, options)
+  try {
+    return await fn()
+  } finally {
+    await release()
+  }
+}
+
 function expandTilde(targetPath: string): string {
   if (targetPath === '~') {
     return os.homedir()

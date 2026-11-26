@@ -302,6 +302,10 @@ describe('wechatsync studio CLI', () => {
       appSecret,
     ])
 
+    // Pre-create bundlePath with looser 0o644 permissions to verify export tightens to 0o600
+    await fs.writeFile(bundlePath, 'old-content', { encoding: 'utf8', mode: 0o644 })
+    await fs.chmod(bundlePath, 0o644)
+
     // Export from homeA
     const exportOut = await runCli([
       'studio',
@@ -316,12 +320,17 @@ describe('wechatsync studio CLI', () => {
     expect(exportOut.stdout).not.toContain(appSecret)
     expect(exportOut.stdout).not.toContain(passphrase)
 
+    const bundleStat = await fs.stat(bundlePath)
+    expect(bundleStat.mode & 0o777).toBe(0o600)
+
     const bundleRaw = await fs.readFile(bundlePath, 'utf8')
     expect(bundleRaw).not.toContain(appSecret)
 
-    // Import into homeB (with a different master key to prove re-encryption works)
+    // Import into homeB (with a different master key and pre-existing expired state to prove recovery)
     process.env.CONTENT_STUDIO_HOME = homeB
     process.env.CONTENT_STUDIO_VAULT_KEY = 'second-studio-master-key-different!'
+    const riskStoreB = new RiskControlStore(homeB)
+    await riskStoreB.markExpired('wx-transfer', 'Previously expired')
 
     const importOut = await runCli([
       'studio',
@@ -334,6 +343,7 @@ describe('wechatsync studio CLI', () => {
     expect(importOut.stdout).toContain('wx-transfer')
     expect(importOut.stdout).not.toContain(appSecret)
     expect(importOut.stdout).not.toContain(passphrase)
+    expect((await riskStoreB.getAccountState('wx-transfer')).status).toBe('healthy')
 
     const vaultB = new AccountVault(getStudioPaths(homeB).vaultDir, process.env.CONTENT_STUDIO_VAULT_KEY)
     const loaded = await vaultB.load('wx-transfer')

@@ -507,6 +507,8 @@ async function handleListAccounts(
 
       return {
         ...account,
+        configuredHealthStatus: account.healthStatus,
+        healthStatus: effectiveHealthStatus,
         effectiveHealthStatus,
         ...(riskState.reason ? { healthReason: riskState.reason } : {}),
         todayCount,

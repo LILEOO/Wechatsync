@@ -2,7 +2,12 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { BatchDispatcher } from '../dispatch/dispatcher'
 import { planBatchDistribution } from '../dispatch/planner'
-import { readJobRecord, writeJobRecord, type JobRecord } from './job-manager'
+import {
+  isJobCancelRequested,
+  readJobRecord,
+  writeJobRecord,
+  type JobRecord,
+} from './job-manager'
 
 export interface RunWorkerJobParams {
   studioHome: string
@@ -32,10 +37,11 @@ export async function runWorkerJob(params: RunWorkerJobParams): Promise<JobRecor
     throw new Error(`Job "${jobId}" not found in "${studioHome}"`)
   }
 
-  if (initial.cancelRequested) {
+  if (initial.cancelRequested || (await isJobCancelRequested(studioHome, jobId))) {
     const now = new Date().toISOString()
     return persistJobPatch(studioHome, jobId, (cur) => ({
       ...cur,
+      cancelRequested: true,
       status: 'cancelled',
       pid: process.pid,
       completedAt: now,
@@ -79,8 +85,7 @@ export async function runWorkerJob(params: RunWorkerJobParams): Promise<JobRecor
       plan,
       sleepImpl: params.sleepImpl,
       shouldCancel: async () => {
-        const latest = await readJobRecord(studioHome, jobId)
-        return Boolean(latest?.cancelRequested)
+        return isJobCancelRequested(studioHome, jobId)
       },
       onProgress: async (progress) => {
         await persistJobPatch(studioHome, jobId, (cur) => ({
@@ -100,10 +105,12 @@ export async function runWorkerJob(params: RunWorkerJobParams): Promise<JobRecor
     })
 
     const completedAt = new Date().toISOString()
+    const cancelSignalled = await isJobCancelRequested(studioHome, jobId)
     return await persistJobPatch(studioHome, jobId, (cur) => {
-      const wasCancelled = cur.cancelRequested || summary.cancelled > 0
+      const wasCancelled = cur.cancelRequested || cancelSignalled || summary.cancelled > 0
       return {
         ...cur,
+        cancelRequested: cur.cancelRequested || cancelSignalled,
         status: wasCancelled ? 'cancelled' : 'completed',
         completedAt,
         updatedAt: completedAt,

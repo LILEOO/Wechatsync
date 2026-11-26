@@ -4,7 +4,12 @@ import { existsSync } from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { ensureStudioWorkspace, getStudioPaths, writeFileAtomic } from '../workspace'
+import {
+  assertSafeBatchId,
+  ensureStudioWorkspace,
+  getStudioPaths,
+  writeFileAtomic,
+} from '../workspace'
 
 export type JobStatus = 'queued' | 'running' | 'completed' | 'cancelled' | 'failed'
 
@@ -73,6 +78,29 @@ export function getJobFilePath(studioHome: string, jobId: string): string {
   return path.join(paths.jobsDir, `${jobId}.json`)
 }
 
+export function getJobCancelSentinelPath(studioHome: string, jobId: string): string {
+  if (!jobId || !SAFE_JOB_ID_PATTERN.test(jobId) || jobId === '.' || jobId === '..') {
+    throw new Error(`Invalid jobId "${jobId}"`)
+  }
+  const paths = getStudioPaths(studioHome)
+  return path.join(paths.jobsDir, `${jobId}.cancel`)
+}
+
+export async function isJobCancelRequested(studioHome: string, jobId: string): Promise<boolean> {
+  if (!jobId || !SAFE_JOB_ID_PATTERN.test(jobId) || jobId === '.' || jobId === '..') {
+    return false
+  }
+  const sentinelPath = getJobCancelSentinelPath(studioHome, jobId)
+  try {
+    await fs.access(sentinelPath)
+    return true
+  } catch {
+    // Fall through to check persisted job record flag
+  }
+  const latest = await readJobRecord(studioHome, jobId)
+  return Boolean(latest?.cancelRequested)
+}
+
 export async function readJobRecord(studioHome: string, jobId: string): Promise<JobRecord | null> {
   if (!jobId || !SAFE_JOB_ID_PATTERN.test(jobId) || jobId === '.' || jobId === '..') {
     return null
@@ -123,6 +151,7 @@ export class JobManager {
   }
 
   async enqueueBatchJob(params: EnqueueBatchJobParams): Promise<JobRecord> {
+    assertSafeBatchId(params.batchId)
     const paths = await ensureStudioWorkspace(params.studioHome)
     const now = new Date().toISOString()
     const jobId = generateJobId()
@@ -167,18 +196,8 @@ export class JobManager {
     )
     child.unref?.()
 
-    if (typeof child.pid === 'number') {
-      const latest = (await readJobRecord(paths.root, jobId)) ?? record
-      const updated: JobRecord = {
-        ...latest,
-        pid: latest.pid ?? child.pid,
-        updatedAt: new Date().toISOString(),
-      }
-      await writeJobRecord(paths.root, updated)
-      return updated
-    }
-
-    return record
+    // Do not perform a post-spawn RMW on the job file; worker-entry.ts owns pid on disk.
+    return typeof child.pid === 'number' ? { ...record, pid: child.pid } : record
   }
 
   async listJobs(studioHome: string): Promise<JobRecord[]> {
@@ -231,10 +250,14 @@ export class JobManager {
       throw new Error(`Job "${jobId}" not found in "${getStudioPaths(studioHome).jobsDir}"`)
     }
 
+    const now = new Date().toISOString()
+    const sentinelPath = getJobCancelSentinelPath(studioHome, jobId)
+    await writeFileAtomic(sentinelPath, `${now}\n`)
+
     const updated: JobRecord = {
       ...record,
       cancelRequested: true,
-      updatedAt: new Date().toISOString(),
+      updatedAt: now,
     }
     await writeJobRecord(studioHome, updated)
     return updated

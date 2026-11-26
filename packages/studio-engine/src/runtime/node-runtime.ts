@@ -19,6 +19,7 @@ interface CompiledHeaderRule {
 }
 
 const DEFAULT_TIMEOUT_MS = 30_000
+const LOGIN_REDIRECT_PATTERN = /(?:login|signin|passport|auth)/i
 
 function normalizeDomainForKey(domain: string): string {
   return domain.trim().toLowerCase().replace(/^\./, '')
@@ -230,6 +231,8 @@ function extractSetCookieHeaders(headers: Headers): string[] {
 export class NodeRuntime implements RuntimeInterface {
   readonly type = 'node' as const
   readonly accountId: string
+  lastRiskHttpStatus?: number
+  lastLoginRedirectUrl?: string
 
   private readonly userAgent: string
   private readonly acceptLanguage?: string
@@ -261,6 +264,28 @@ export class NodeRuntime implements RuntimeInterface {
           ...cookie,
           path: cookie.path && cookie.path.startsWith('/') ? cookie.path : '/',
         })
+      }
+    }
+  }
+
+  resetRiskObservation(): void {
+    this.lastRiskHttpStatus = undefined
+    this.lastLoginRedirectUrl = undefined
+  }
+
+  private observeRiskResponse(response: Response, requestUrl: URL, effectiveUrl: URL): void {
+    const status = response.status
+    if (status === 403 || status === 429) {
+      this.lastRiskHttpStatus = status
+    } else if (status === 401 && this.lastRiskHttpStatus !== 403 && this.lastRiskHttpStatus !== 429) {
+      this.lastRiskHttpStatus = 401
+    }
+
+    if (response.url && effectiveUrl.href !== requestUrl.href) {
+      const targetTarget = `${effectiveUrl.hostname}${effectiveUrl.pathname}`
+      const initialTarget = `${requestUrl.hostname}${requestUrl.pathname}`
+      if (LOGIN_REDIRECT_PATTERN.test(targetTarget) && !LOGIN_REDIRECT_PATTERN.test(initialTarget)) {
+        this.lastLoginRedirectUrl = effectiveUrl.href
       }
     }
   }
@@ -407,6 +432,7 @@ export class NodeRuntime implements RuntimeInterface {
         }
       }
       await this.captureSetCookies(response, effectiveUrl)
+      this.observeRiskResponse(response, parsedUrl, effectiveUrl)
       return response
     } finally {
       clearTimeout(timeoutHandle)

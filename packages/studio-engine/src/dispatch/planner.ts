@@ -3,6 +3,7 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 import type { AccountChannel, AccountDescriptor, ManifestDispatchEntry } from '../types'
 import {
+  assertSafeBatchId,
   getStudioPaths,
   loadAccountsConfig,
   loadRiskControlConfig,
@@ -114,6 +115,7 @@ export async function planBatchDistribution(
     retryFailedOnly = false,
   } = params
 
+  assertSafeBatchId(batchId)
   const paths = getStudioPaths(studioHome)
   const batchDir = path.join(paths.batchesDir, batchId)
   const manifestPath = path.join(batchDir, 'manifest.json')

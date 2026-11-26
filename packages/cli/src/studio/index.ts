@@ -212,6 +212,9 @@ export function registerStudioCommands(program: Command): void {
           healthStatus: 'healthy',
         })
 
+        const riskStore = new RiskControlStore(studioHome)
+        await riskStore.resumeAccount(accountId)
+
         console.log(
           chalk.green(
             `✓ 已保存官方 API 账号 "${accountId}" (${options.alias}, channel=wechat-official-api)`,
@@ -302,6 +305,7 @@ export function registerStudioCommands(program: Command): void {
         const outPath = path.resolve(options.out)
         await fs.mkdir(path.dirname(outPath), { recursive: true })
         await fs.writeFile(outPath, `${bundleJson}\n`, { encoding: 'utf8', mode: 0o600 })
+        await fs.chmod(outPath, 0o600)
 
         console.log(chalk.green(`✓ 已导出加密凭证包: ${outPath}`))
       },
@@ -320,6 +324,9 @@ export function registerStudioCommands(program: Command): void {
       const bundlePath = path.resolve(file)
       const bundleJson = await fs.readFile(bundlePath, 'utf8')
       const accountId = await vault.importEncryptedBundle(bundleJson, options.passphrase)
+
+      const riskStore = new RiskControlStore(studioHome)
+      await riskStore.resumeAccount(accountId)
 
       console.log(chalk.green(`✓ 已导入账号凭证 "${accountId}" 到 ${paths.vaultDir}`))
     })
@@ -398,7 +405,8 @@ export function registerStudioCommands(program: Command): void {
     .option('--home <dir>', '指定 CONTENT_STUDIO_HOME 目录')
     .action(async (options: { dryRun?: boolean; home?: string }) => {
       const studioHome = resolveStudioHome(options.home)
-      const cliBinPath = process.env.WECHATSYNC_CLI_BIN || process.argv[1] || 'wechatsync'
+      const cliBinPath =
+        process.env.WECHATSYNC_CLI_BIN || (process.argv[1] ? path.resolve(process.argv[1]) : 'wechatsync')
       const result = await syncHostSchedules(studioHome, cliBinPath, {
         dryRun: Boolean(options.dryRun),
       })

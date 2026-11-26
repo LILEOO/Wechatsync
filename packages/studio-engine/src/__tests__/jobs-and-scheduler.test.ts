@@ -86,8 +86,15 @@ describe('JobManager & Two-Phase Scheduler', () => {
     const cancelled = await manager.cancelJob(tmpDir, job.jobId)
     expect(cancelled.cancelRequested).toBe(true)
 
+    const sentinelPath = path.join(tmpDir, 'state', 'jobs', `${job.jobId}.cancel`)
+    await expect(fs.stat(sentinelPath)).resolves.toBeDefined()
+
     const reRead = await manager.getJobStatus(tmpDir, job.jobId)
     expect(reRead?.cancelRequested).toBe(true)
+
+    await expect(
+      manager.enqueueBatchJob({ studioHome: tmpDir, batchId: '../unsafe' }),
+    ).rejects.toThrow(/Invalid batchId/)
   })
 
   it('2. runScheduledJob pre-flight: when ALL target accounts are expired or paused_risk_control, invokeClaude is NEVER called (0 invocations), log report is written, and webhook receives alert', async () => {
@@ -395,9 +402,13 @@ describe('JobManager & Two-Phase Scheduler', () => {
     expect(plist).toContain('<key>CONTENT_STUDIO_HOME</key>')
     expect(plist).toContain('<string>/Users/leo/.content-studio</string>')
     expect(plist).toContain('<string>/usr/local/bin/content-studio</string>')
+    expect(plist).toContain('<string>studio</string>')
     expect(plist).toContain('<string>schedule</string>')
     expect(plist).toContain('<string>run</string>')
     expect(plist).toContain('<string>weekday-morning</string>')
+    expect(plist.indexOf('<string>studio</string>')).toBeLessThan(
+      plist.indexOf('<string>schedule</string>'),
+    )
     expect(plist).toContain('<key>StartCalendarInterval</key>')
     expect(plist).toContain('<key>Hour</key>')
     expect(plist).toContain('<integer>8</integer>')
@@ -435,9 +446,9 @@ describe('JobManager & Two-Phase Scheduler', () => {
     expect(block.startsWith('# BEGIN content-studio\n')).toBe(true)
     expect(block.trimEnd().endsWith('# END content-studio')).toBe(true)
     expect(block).toContain('0 9 * * *')
-    expect(block).toContain('enabled-daily')
+    expect(block).toContain('studio schedule run "enabled-daily"')
     expect(block).toContain('15 20 * * 1,3,5')
-    expect(block).toContain('enabled-evening')
+    expect(block).toContain('studio schedule run "enabled-evening"')
     expect(block).not.toContain('disabled-weekly')
 
     // Idempotent merge into existing crontab

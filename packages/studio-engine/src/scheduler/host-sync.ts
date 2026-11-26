@@ -175,6 +175,7 @@ export function renderLaunchdPlist(
     '  <key>ProgramArguments</key>',
     '  <array>',
     `    <string>${xmlEscape(cliBinPath)}</string>`,
+    '    <string>studio</string>',
     '    <string>schedule</string>',
     '    <string>run</string>',
     `    <string>${xmlEscape(schedule.id)}</string>`,
@@ -213,7 +214,7 @@ export function renderCrontabBlock(
     const safeLogId = sanitizeLabelSegment(schedule.id)
     const logFile = path.join(resolvedHome, 'logs', `cron-${safeLogId}.log`)
     lines.push(
-      `${schedule.cron.trim()} CONTENT_STUDIO_HOME=${shellQuote(resolvedHome)} ${shellQuote(cliBinPath)} schedule run ${shellQuote(schedule.id)} >> ${shellQuote(logFile)} 2>&1`,
+      `${schedule.cron.trim()} CONTENT_STUDIO_HOME=${shellQuote(resolvedHome)} ${shellQuote(cliBinPath)} studio schedule run ${shellQuote(schedule.id)} >> ${shellQuote(logFile)} 2>&1`,
     )
   }
 

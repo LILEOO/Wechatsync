@@ -1,8 +1,11 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { marked } from 'marked'
 import type { Article, PlatformAdapter, SyncResult } from '@wechatsync/core'
 import type { AccountDescriptor, ManifestDispatchEntry } from '../types'
 import {
+  assertSafeBatchId,
   getStudioPaths,
   loadAccountsConfig,
   loadRiskControlConfig,
@@ -61,6 +64,137 @@ export interface BatchDispatcherOptions {
   createWechatChannelImpl?: (options: WechatOfficialApiChannelOptions) => WechatOfficialApiChannel
 }
 
+const IMAGE_MIME_BY_EXT: Readonly<Record<string, string>> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.svg': 'image/svg+xml',
+  '.bmp': 'image/bmp',
+}
+
+const YAML_FRONTMATTER_PATTERN = /^---\r?\n[\s\S]*?\r?\n---\r?\n?/
+const MARKDOWN_IMAGE_PATTERN = /!\[([^\]]*)\]\((<[^>]+>|[^)\s]+)([^)]*)\)/g
+const HTML_IMG_SRC_PATTERN = /(<img\b[^>]*?\bsrc=["'])([^"']+)(["'])/gi
+
+function stripYamlFrontmatter(markdown: string): string {
+  return markdown.replace(YAML_FRONTMATTER_PATTERN, '')
+}
+
+function isNonLocalImageSrc(src: string): boolean {
+  return (
+    !src ||
+    /^https?:\/\//i.test(src) ||
+    src.startsWith('//') ||
+    /^data:/i.test(src) ||
+    /^blob:/i.test(src)
+  )
+}
+
+async function resolveLocalImageToDataUri(
+  rawSrc: string,
+  articleDir: string,
+): Promise<string | null> {
+  const trimmed = rawSrc.trim()
+  if (isNonLocalImageSrc(trimmed)) {
+    return null
+  }
+
+  let absPath: string
+  if (/^file:\/\//i.test(trimmed)) {
+    try {
+      absPath = fileURLToPath(trimmed)
+    } catch {
+      return null
+    }
+  } else {
+    const withoutQueryOrHash = trimmed.split(/[?#]/, 1)[0]
+    let decoded = withoutQueryOrHash
+    try {
+      decoded = decodeURIComponent(withoutQueryOrHash)
+    } catch {
+      decoded = withoutQueryOrHash
+    }
+    absPath = path.isAbsolute(decoded) ? decoded : path.resolve(articleDir, decoded)
+  }
+
+  const ext = path.extname(absPath).toLowerCase()
+  const mime = IMAGE_MIME_BY_EXT[ext]
+  if (!mime) {
+    return null
+  }
+
+  try {
+    const bytes = await fs.readFile(absPath)
+    return `data:${mime};base64,${bytes.toString('base64')}`
+  } catch {
+    return null
+  }
+}
+
+async function inlineLocalMarkdownImages(markdown: string, articleDir: string): Promise<string> {
+  const cache = new Map<string, string | null>()
+  const convert = async (rawSrc: string): Promise<string | null> => {
+    if (cache.has(rawSrc)) {
+      return cache.get(rawSrc) ?? null
+    }
+    const dataUri = await resolveLocalImageToDataUri(rawSrc, articleDir)
+    cache.set(rawSrc, dataUri)
+    return dataUri
+  }
+
+  // Replace Markdown image links: ![alt](src "title") or ![alt](<src> "title")
+  const mdMatches = Array.from(markdown.matchAll(MARKDOWN_IMAGE_PATTERN))
+  let out = markdown
+  if (mdMatches.length > 0) {
+    let result = ''
+    let lastIndex = 0
+    for (const match of mdMatches) {
+      const start = match.index ?? 0
+      result += out.slice(lastIndex, start)
+      const alt = match[1]
+      const rawTarget = match[2]
+      const tail = match[3] ?? ''
+      const unwrapped =
+        rawTarget.startsWith('<') && rawTarget.endsWith('>')
+          ? rawTarget.slice(1, -1)
+          : rawTarget
+      const dataUri = await convert(unwrapped)
+      if (dataUri) {
+        result += `![${alt}](${dataUri}${tail})`
+      } else {
+        result += match[0]
+      }
+      lastIndex = start + match[0].length
+    }
+    result += out.slice(lastIndex)
+    out = result
+  }
+
+  // Replace raw HTML <img src="..."> tags if present in Markdown
+  const htmlMatches = Array.from(out.matchAll(HTML_IMG_SRC_PATTERN))
+  if (htmlMatches.length > 0) {
+    let result = ''
+    let lastIndex = 0
+    for (const match of htmlMatches) {
+      const start = match.index ?? 0
+      result += out.slice(lastIndex, start)
+      const dataUri = await convert(match[2])
+      if (dataUri) {
+        result += `${match[1]}${dataUri}${match[3]}`
+      } else {
+        result += match[0]
+      }
+      lastIndex = start + match[0].length
+    }
+    result += out.slice(lastIndex)
+    out = result
+  }
+
+  return out
+}
+
 function defaultSleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
@@ -92,6 +226,7 @@ export class BatchDispatcher {
       throw new Error(`Cannot execute distribution plan for batch "${batchId}": ${errorMessages}`)
     }
 
+    assertSafeBatchId(batchId)
     const paths = getStudioPaths(studioHome)
     const batchDir = path.join(paths.batchesDir, batchId)
     const manifestPath = path.join(batchDir, 'manifest.json')
@@ -168,9 +303,15 @@ export class BatchDispatcher {
       })
     }
 
+    interface AttemptRiskObservation {
+      httpStatus?: number
+      loginRedirectUrl?: string
+    }
+
     const executeSingleAttempt = async (
       task: PlannedDispatchTask,
       account: AccountDescriptor,
+      riskObservation: AttemptRiskObservation,
     ): Promise<SyncResult> => {
       const manifestArticle = articleById.get(task.articleId)
       const baseMarkdown = await fs.readFile(task.sourcePath, 'utf8')
@@ -220,10 +361,20 @@ export class BatchDispatcher {
           )
         }
 
+        const strippedMarkdown = stripYamlFrontmatter(baseMarkdown)
         const footer = account.footerMarkdown?.trim()
+        const markdownWithFooter = footer
+          ? `${strippedMarkdown.trimEnd()}\n\n${footer}\n`
+          : strippedMarkdown
+        const preparedMarkdown = await inlineLocalMarkdownImages(
+          markdownWithFooter,
+          path.dirname(task.sourcePath),
+        )
+        const renderedHtml = await marked.parse(preparedMarkdown)
         const articleWithFooter: Article = {
           ...baseArticle,
-          markdown: footer ? `${baseMarkdown.trimEnd()}\n\n${footer}\n` : baseMarkdown,
+          markdown: preparedMarkdown,
+          html: renderedHtml,
         }
 
         const runtime = new NodeRuntime({
@@ -246,6 +397,8 @@ export class BatchDispatcher {
           const adapter = await createAdapter(account.platform, runtime)
           return await adapter.publish(articleWithFooter, { draftOnly: true })
         } finally {
+          riskObservation.httpStatus = runtime.lastRiskHttpStatus
+          riskObservation.loginRedirectUrl = runtime.lastLoginRedirectUrl
           await runtime.close()
         }
       }
@@ -376,149 +529,176 @@ export class BatchDispatcher {
         const maxAttempts = 1 + riskConfig.maxRetries
         let finalEntry: ManifestDispatchEntry | null = null
 
-        const releaseLock = await riskStore.acquireAccountLock(task.accountId)
+        let releaseLock: (() => Promise<void>) | null = null
         try {
-          executedOnPlatform++
-          for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-            try {
-              const result = await executeSingleAttempt(task, account)
-              if (result.success) {
-                await riskStore.incrementTodayCount(task.accountId)
-                finalEntry = {
-                  dispatchId: task.dispatchId,
-                  articleId: task.articleId,
-                  accountId: task.accountId,
-                  platform: task.platform,
-                  status: 'synced',
-                  attempts: attempt,
-                  contentHash: task.contentHash,
-                  startedAt,
-                  completedAt: new Date().toISOString(),
-                  postId: result.postId,
-                  postUrl: result.postUrl,
-                  draftOnly: result.draftOnly ?? true,
-                  result,
-                }
-                synced++
-                break
-              }
+          releaseLock = await riskStore.acquireAccountLock(task.accountId)
+        } catch (lockErr) {
+          finalEntry = {
+            dispatchId: task.dispatchId,
+            articleId: task.articleId,
+            accountId: task.accountId,
+            platform: task.platform,
+            status: 'failed',
+            attempts: 0,
+            contentHash: task.contentHash,
+            startedAt,
+            completedAt: new Date().toISOString(),
+            error: lockErr instanceof Error ? lockErr.message : String(lockErr),
+          }
+          failed++
+        }
 
-              const signal = classifyRiskSignal(result.error ?? 'Publish failed')
-              if (signal.isRiskControl) {
-                await riskStore.markPaused(task.accountId, signal.reason)
-                pausedAccounts.add(task.accountId)
-                finalEntry = {
-                  dispatchId: task.dispatchId,
-                  articleId: task.articleId,
-                  accountId: task.accountId,
-                  platform: task.platform,
-                  status: 'failed',
-                  attempts: attempt,
-                  contentHash: task.contentHash,
-                  startedAt,
-                  completedAt: new Date().toISOString(),
-                  error: signal.reason,
-                  result,
+        if (releaseLock) {
+          try {
+            executedOnPlatform++
+            for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+              const riskObservation: AttemptRiskObservation = {}
+              try {
+                const result = await executeSingleAttempt(task, account, riskObservation)
+                if (result.success) {
+                  await riskStore.incrementTodayCount(task.accountId)
+                  finalEntry = {
+                    dispatchId: task.dispatchId,
+                    articleId: task.articleId,
+                    accountId: task.accountId,
+                    platform: task.platform,
+                    status: 'synced',
+                    attempts: attempt,
+                    contentHash: task.contentHash,
+                    startedAt,
+                    completedAt: new Date().toISOString(),
+                    postId: result.postId,
+                    postUrl: result.postUrl,
+                    draftOnly: result.draftOnly ?? true,
+                    result,
+                  }
+                  synced++
+                  break
                 }
-                failed++
-                break
-              }
 
-              if (signal.isAuthExpired) {
-                await riskStore.markExpired(task.accountId, signal.reason)
-                expiredAccounts.add(task.accountId)
-                finalEntry = {
-                  dispatchId: task.dispatchId,
-                  articleId: task.articleId,
-                  accountId: task.accountId,
-                  platform: task.platform,
-                  status: 'failed',
-                  attempts: attempt,
-                  contentHash: task.contentHash,
-                  startedAt,
-                  completedAt: new Date().toISOString(),
-                  error: signal.reason,
-                  result,
+                const signal = classifyRiskSignal(
+                  result.error ?? 'Publish failed',
+                  riskObservation.httpStatus,
+                  { loginRedirectUrl: riskObservation.loginRedirectUrl },
+                )
+                if (signal.isRiskControl) {
+                  await riskStore.markPaused(task.accountId, signal.reason)
+                  pausedAccounts.add(task.accountId)
+                  finalEntry = {
+                    dispatchId: task.dispatchId,
+                    articleId: task.articleId,
+                    accountId: task.accountId,
+                    platform: task.platform,
+                    status: 'failed',
+                    attempts: attempt,
+                    contentHash: task.contentHash,
+                    startedAt,
+                    completedAt: new Date().toISOString(),
+                    error: signal.reason,
+                    result,
+                  }
+                  failed++
+                  break
                 }
-                failed++
-                break
-              }
 
-              if (attempt === maxAttempts) {
-                finalEntry = {
-                  dispatchId: task.dispatchId,
-                  articleId: task.articleId,
-                  accountId: task.accountId,
-                  platform: task.platform,
-                  status: 'failed',
-                  attempts: attempt,
-                  contentHash: task.contentHash,
-                  startedAt,
-                  completedAt: new Date().toISOString(),
-                  error: result.error ?? 'Publish failed',
-                  result,
+                if (signal.isAuthExpired) {
+                  await riskStore.markExpired(task.accountId, signal.reason)
+                  expiredAccounts.add(task.accountId)
+                  finalEntry = {
+                    dispatchId: task.dispatchId,
+                    articleId: task.articleId,
+                    accountId: task.accountId,
+                    platform: task.platform,
+                    status: 'failed',
+                    attempts: attempt,
+                    contentHash: task.contentHash,
+                    startedAt,
+                    completedAt: new Date().toISOString(),
+                    error: signal.reason,
+                    result,
+                  }
+                  failed++
+                  break
                 }
-                failed++
-              }
-            } catch (err) {
-              const signal = classifyRiskSignal(err)
-              if (signal.isRiskControl) {
-                await riskStore.markPaused(task.accountId, signal.reason)
-                pausedAccounts.add(task.accountId)
-                finalEntry = {
-                  dispatchId: task.dispatchId,
-                  articleId: task.articleId,
-                  accountId: task.accountId,
-                  platform: task.platform,
-                  status: 'failed',
-                  attempts: attempt,
-                  contentHash: task.contentHash,
-                  startedAt,
-                  completedAt: new Date().toISOString(),
-                  error: signal.reason,
-                }
-                failed++
-                break
-              }
 
-              if (signal.isAuthExpired) {
-                await riskStore.markExpired(task.accountId, signal.reason)
-                expiredAccounts.add(task.accountId)
-                finalEntry = {
-                  dispatchId: task.dispatchId,
-                  articleId: task.articleId,
-                  accountId: task.accountId,
-                  platform: task.platform,
-                  status: 'failed',
-                  attempts: attempt,
-                  contentHash: task.contentHash,
-                  startedAt,
-                  completedAt: new Date().toISOString(),
-                  error: signal.reason,
+                if (attempt === maxAttempts) {
+                  finalEntry = {
+                    dispatchId: task.dispatchId,
+                    articleId: task.articleId,
+                    accountId: task.accountId,
+                    platform: task.platform,
+                    status: 'failed',
+                    attempts: attempt,
+                    contentHash: task.contentHash,
+                    startedAt,
+                    completedAt: new Date().toISOString(),
+                    error: result.error ?? 'Publish failed',
+                    result,
+                  }
+                  failed++
                 }
-                failed++
-                break
-              }
+              } catch (err) {
+                const signal = classifyRiskSignal(err, riskObservation.httpStatus, {
+                  loginRedirectUrl: riskObservation.loginRedirectUrl,
+                })
+                if (signal.isRiskControl) {
+                  await riskStore.markPaused(task.accountId, signal.reason)
+                  pausedAccounts.add(task.accountId)
+                  finalEntry = {
+                    dispatchId: task.dispatchId,
+                    articleId: task.articleId,
+                    accountId: task.accountId,
+                    platform: task.platform,
+                    status: 'failed',
+                    attempts: attempt,
+                    contentHash: task.contentHash,
+                    startedAt,
+                    completedAt: new Date().toISOString(),
+                    error: signal.reason,
+                  }
+                  failed++
+                  break
+                }
 
-              if (attempt === maxAttempts) {
-                finalEntry = {
-                  dispatchId: task.dispatchId,
-                  articleId: task.articleId,
-                  accountId: task.accountId,
-                  platform: task.platform,
-                  status: 'failed',
-                  attempts: attempt,
-                  contentHash: task.contentHash,
-                  startedAt,
-                  completedAt: new Date().toISOString(),
-                  error: err instanceof Error ? err.message : String(err),
+                if (signal.isAuthExpired) {
+                  await riskStore.markExpired(task.accountId, signal.reason)
+                  expiredAccounts.add(task.accountId)
+                  finalEntry = {
+                    dispatchId: task.dispatchId,
+                    articleId: task.articleId,
+                    accountId: task.accountId,
+                    platform: task.platform,
+                    status: 'failed',
+                    attempts: attempt,
+                    contentHash: task.contentHash,
+                    startedAt,
+                    completedAt: new Date().toISOString(),
+                    error: signal.reason,
+                  }
+                  failed++
+                  break
                 }
-                failed++
+
+                if (attempt === maxAttempts) {
+                  finalEntry = {
+                    dispatchId: task.dispatchId,
+                    articleId: task.articleId,
+                    accountId: task.accountId,
+                    platform: task.platform,
+                    status: 'failed',
+                    attempts: attempt,
+                    contentHash: task.contentHash,
+                    startedAt,
+                    completedAt: new Date().toISOString(),
+                    error: err instanceof Error ? err.message : String(err),
+                  }
+                  failed++
+                }
               }
             }
+          } finally {
+            await releaseLock()
           }
-        } finally {
-          await releaseLock()
         }
 
         if (finalEntry) {

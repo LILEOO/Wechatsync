@@ -3,6 +3,7 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 import type { BatchManifest, ScheduleConfig, ScheduleMode } from '../types'
 import {
+  assertSafeBatchId,
   ensureStudioWorkspace,
   loadAccountsConfig,
   loadRoutingPresets,
@@ -486,7 +487,7 @@ export async function runScheduledJob(params: RunScheduledJobParams): Promise<Sc
     }
   }
 
-  const batchId = claudeResult.batchId
+  const batchId = assertSafeBatchId(claudeResult.batchId)
   const manifestPath = path.join(paths.batchesDir, batchId, 'manifest.json')
 
   if (mode === 'generate_only') {

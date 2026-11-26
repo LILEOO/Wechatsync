@@ -277,6 +277,7 @@ describe('MCP Studio Tools', () => {
     expect(wx.dailyLimit).toBe(3)
 
     const zhihu = result.accounts.find((a) => a.id === 'zhihu-acc-2')!
+    expect(zhihu.healthStatus).toBe('paused_risk_control')
     expect(zhihu.effectiveHealthStatus).toBe('paused_risk_control')
     expect(zhihu.healthReason).toContain('429')
     expect(zhihu.todayCount).toBe(0)
