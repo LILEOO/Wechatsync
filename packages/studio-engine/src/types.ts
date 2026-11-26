@@ -111,16 +111,20 @@ export const ManifestArticleSchema = z.object({
   cover: z.string().optional(),
   tags: z.array(z.string()).optional(),
   author: z.string().optional(),
+  targetAccounts: z.array(z.string().min(1)).optional(),
 })
 export type ManifestArticle = z.infer<typeof ManifestArticleSchema>
 
 export const ManifestDispatchStatusSchema = z.enum([
   'pending',
   'running',
+  'synced',
   'succeeded',
   'failed',
   'skipped',
+  'skipped_risk_control',
   'paused_risk_control',
+  'cancelled',
 ])
 export type ManifestDispatchStatus = z.infer<typeof ManifestDispatchStatusSchema>
 
@@ -142,6 +146,7 @@ export const ManifestDispatchEntrySchema = z.object({
   platform: z.string().min(1),
   status: ManifestDispatchStatusSchema,
   attempts: z.number().int().nonnegative().default(0),
+  contentHash: z.string().optional(),
   scheduledAt: z.string().optional(),
   startedAt: z.string().optional(),
   completedAt: z.string().optional(),
