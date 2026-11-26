@@ -119,7 +119,7 @@ export class AccountVault {
 
   getSecretFilePath(accountId: string): string {
     const safeId = this.validateAccountId(accountId)
-    return path.join(this.vaultDir, `${safeId}.vault.json`)
+    return path.join(this.vaultDir, `${safeId}.enc.json`)
   }
 
   async save(accountId: string, secret: AccountSecret): Promise<void> {

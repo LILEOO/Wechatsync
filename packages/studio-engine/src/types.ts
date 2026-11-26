@@ -95,6 +95,7 @@ export const ScheduleConfigSchema = z.object({
   preset: z.string().optional(),
   accounts: z.array(z.string().min(1)).optional(),
   style: z.string().optional(),
+  jitterMinutes: z.number().int().min(0).max(1440).default(25),
   enabled: z.boolean().default(true),
   lastRunAt: z.string().optional(),
   notes: z.string().optional(),

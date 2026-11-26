@@ -109,12 +109,24 @@ describe('workspace & AccountVault', () => {
         id: 'daily-morning',
         cron: '0 9 * * *',
         preset: 'tech-matrix',
+        jitterMinutes: 10,
         enabled: true,
       },
     ]
     await saveSchedulesConfig(tmpDir, schedules)
     const loadedSchedules = await loadSchedulesConfig(tmpDir)
     expect(loadedSchedules).toEqual(schedules)
+    expect(loadedSchedules[0].jitterMinutes).toBe(10)
+
+    // Verify jitterMinutes defaults to 25 when omitted in schedules.yaml
+    await fs.writeFile(
+      path.join(tmpDir, 'config', 'schedules.yaml'),
+      'schedules:\n  - id: default-jitter\n    cron: "0 10 * * *"\n    enabled: true\n',
+      'utf8',
+    )
+    const defaultJitterSchedules = await loadSchedulesConfig(tmpDir)
+    expect(defaultJitterSchedules).toHaveLength(1)
+    expect(defaultJitterSchedules[0].jitterMinutes).toBe(25)
   })
 
   it('4. AccountVault.save + load round-trips official-api and cookie secrets with 0o600 permissions', async () => {
@@ -150,7 +162,7 @@ describe('workspace & AccountVault', () => {
     expect(await vault.load('zhihu-tech')).toEqual(cookieSecret)
     expect(await vault.load('nonexistent')).toBeNull()
 
-    const vaultFile = path.join(paths.vaultDir, 'wechat-main.vault.json')
+    const vaultFile = path.join(paths.vaultDir, 'wechat-main.enc.json')
     const stat = await fs.stat(vaultFile)
     expect(stat.mode & 0o777).toBe(0o600)
   })
@@ -181,7 +193,7 @@ describe('workspace & AccountVault', () => {
       appSecret: 'secret-corrupt',
     })
 
-    const corruptFile = path.join(paths.vaultDir, 'acc-corrupt.vault.json')
+    const corruptFile = path.join(paths.vaultDir, 'acc-corrupt.enc.json')
     const raw = JSON.parse(await fs.readFile(corruptFile, 'utf8'))
     raw.ciphertext = Buffer.from('corrupted-bytes-here').toString('base64')
     await fs.writeFile(corruptFile, JSON.stringify(raw), 'utf8')
