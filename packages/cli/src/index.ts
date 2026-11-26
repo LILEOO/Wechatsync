@@ -17,6 +17,7 @@ import path from 'path'
 import juice from 'juice'
 import { ExtensionBridge } from '@wechatsync/mcp-server/bridge'
 import type { PlatformInfo, SyncResult } from '@wechatsync/mcp-server/bridge'
+import { registerStudioCommands } from './studio/index'
 
 const WS_PORT = parseInt(process.env.SYNC_WS_PORT || '9527', 10)
 
@@ -964,6 +965,10 @@ program
       process.exit(0)
     }
   })
+
+// ============ studio 命令 ============
+
+registerStudioCommands(program)
 
 // ============ 默认行为 ============
 

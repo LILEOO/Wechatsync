@@ -9,6 +9,7 @@ export default defineConfig({
   banner: {
     js: '#!/usr/bin/env node',
   },
-  // 把 mcp-server 的代码打包进来，不作为外部依赖
-  noExternal: ['@wechatsync/mcp-server'],
+  // 把 workspace 内部包打包进来，playwright 保持可选外部依赖
+  noExternal: ['@wechatsync/mcp-server', '@wechatsync/studio-engine'],
+  external: ['playwright'],
 })
