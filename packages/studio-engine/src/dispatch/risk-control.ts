@@ -9,12 +9,15 @@ import { createNodeAdapter } from '../runtime/adapter-factory'
 import { CoverPoolResolver } from '../channels/cover-pool'
 import { WechatOfficialApiChannel } from '../channels/wechat-official-api'
 
-const RISK_CONTROL_PATTERN = /验证|captcha|风控|频繁|冻结|滑块|异常访问|forbidden/i
+const RISK_CONTROL_PATTERN =
+  /验证|captcha|风控|频繁|冻结|滑块|异常访问|forbidden|too\s+many\s+requests|rate[\s_-]*limit/i
 const AUTH_EXPIRED_PATTERN =
   /未登录|登录失效|登录过期|cookie.*过期|unauthorized|not\s+logged\s+in|token.*invalid|invalid.*credential|40001|40125/i
-const HTTP_STATUS_IN_MSG_PATTERN = /(?:\bHTTP\s*|\()(401|403|429)\b/i
+const HTTP_STATUS_IN_MSG_PATTERN =
+  /(?:\bHTTP(?:\/\d(?:\.\d)?)?\s+|\bstatus(?:\s+code)?[:\s=]+|\()(401|403|429)\b|\b(401|403|429)\s+(?:Unauthorized|Forbidden|Too\s+Many\s+Requests)\b/i
 const ACCOUNT_ID_PATTERN = /^[a-zA-Z0-9._-]+$/
 const EXPIRING_SOON_WINDOW_MS = 24 * 60 * 60 * 1000
+const DEFAULT_CORRUPT_LOCK_GRACE_MS = 2000
 
 export interface RiskSignalClassification {
   isRiskControl: boolean
@@ -33,6 +36,7 @@ export interface AccountRiskState {
 export interface AcquireLockOptions {
   timeoutMs?: number
   pollIntervalMs?: number
+  corruptLockGraceMs?: number
 }
 
 export interface AccountHealthCheckResult {
@@ -78,8 +82,9 @@ function extractHttpStatus(error: unknown, explicitStatus?: number): number | un
   }
   const msg = extractErrorMessage(error)
   const match = HTTP_STATUS_IN_MSG_PATTERN.exec(msg)
-  if (match) {
-    return Number.parseInt(match[1], 10)
+  const matchedCode = match?.[1] ?? match?.[2]
+  if (matchedCode) {
+    return Number.parseInt(matchedCode, 10)
   }
   return undefined
 }
@@ -283,6 +288,7 @@ export class RiskControlStore {
     const lockPath = path.join(this.paths.locksDir, `${accountId}.lock`)
     const timeoutMs = options.timeoutMs ?? 200
     const pollIntervalMs = options.pollIntervalMs ?? 25
+    const corruptLockGraceMs = options.corruptLockGraceMs ?? DEFAULT_CORRUPT_LOCK_GRACE_MS
     const deadline = Date.now() + timeoutMs
 
     while (true) {
@@ -324,8 +330,37 @@ export class RiskControlStore {
           holderPid = null
         }
 
-        // Reclaim stale or corrupted lock file
-        if (holderPid === null || !isProcessAlive(holderPid)) {
+        if (holderPid === null) {
+          // Guard against TOCTOU race where a concurrent creator opened the lock
+          // file with O_EXCL and hasn't finished writing its PID JSON yet.
+          let ageMs = Infinity
+          try {
+            const stat = await fs.stat(lockPath)
+            ageMs = Date.now() - stat.mtimeMs
+          } catch (statErr) {
+            if ((statErr as NodeJS.ErrnoException).code === 'ENOENT') {
+              continue
+            }
+            throw statErr
+          }
+
+          if (ageMs >= corruptLockGraceMs) {
+            await fs.unlink(lockPath).catch(() => undefined)
+            continue
+          }
+
+          if (Date.now() >= deadline) {
+            throw new Error(
+              `Account lock for "${accountId}" is currently being initialized (${lockPath})`,
+            )
+          }
+
+          await new Promise((resolve) => setTimeout(resolve, pollIntervalMs))
+          continue
+        }
+
+        // Reclaim stale lock file whose holder PID is no longer alive
+        if (!isProcessAlive(holderPid)) {
           await fs.unlink(lockPath).catch(() => undefined)
           continue
         }

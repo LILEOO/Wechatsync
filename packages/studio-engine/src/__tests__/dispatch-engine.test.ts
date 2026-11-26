@@ -723,4 +723,157 @@ describe('RiskControlStore, Planner & BatchDispatcher', () => {
     expect(zhihuRes).toMatchObject({ status: 'expiring_soon' })
     expect(juejinRes).toMatchObject({ status: 'paused_risk_control' })
   })
+
+  it('9. expired (401) account skips remaining tasks in the same batch while healthy accounts still complete', async () => {
+    const accounts: AccountDescriptor[] = [
+      {
+        id: 'acct-exp',
+        platform: 'zhihu',
+        displayName: '过期号',
+        channel: 'node-cookie',
+        enabled: true,
+        healthStatus: 'healthy',
+      },
+      {
+        id: 'acct-ok',
+        platform: 'zhihu',
+        displayName: '正常号',
+        channel: 'node-cookie',
+        enabled: true,
+        healthStatus: 'healthy',
+      },
+    ]
+    await saveAccountsConfig(tmpDir, accounts)
+    await writeFileAtomic(
+      path.join(tmpDir, 'config', 'risk-control.yaml'),
+      'minDelayMs: 0\nmaxDelayMs: 0\nmaxRetries: 2\n',
+    )
+
+    const vault = new AccountVault(path.join(tmpDir, 'vault'), MASTER_KEY)
+    await vault.save('acct-exp', {
+      type: 'cookie',
+      cookies: [{ name: 'z_c0', value: 'old', domain: '.zhihu.com' }],
+      userAgent: 'UA-Exp',
+    })
+    await vault.save('acct-ok', {
+      type: 'cookie',
+      cookies: [{ name: 'z_c0', value: 'ok', domain: '.zhihu.com' }],
+      userAgent: 'UA-Ok',
+    })
+
+    const { manifestPath } = await writeBatchFixture(tmpDir, 'batch-expired', [
+      { articleId: 'art-1', title: 'Art 1', markdown: '# 1' },
+      { articleId: 'art-2', title: 'Art 2', markdown: '# 2' },
+      { articleId: 'art-3', title: 'Art 3', markdown: '# 3' },
+    ])
+
+    const plan = await planBatchDistribution({
+      studioHome: tmpDir,
+      batchId: 'batch-expired',
+      routingOverrides: {
+        'art-1': ['acct-exp'],
+        'art-2': ['acct-exp'],
+        'art-3': ['acct-ok'],
+      },
+    })
+
+    let expCalls = 0
+    let okCalls = 0
+    const dispatcher = new BatchDispatcher({
+      vaultMasterKey: MASTER_KEY,
+      createAdapterImpl: async (platform, runtime) =>
+        ({
+          meta: { id: platform, name: platform, icon: '', homepage: '', capabilities: ['draft'] },
+          init: async () => undefined,
+          checkAuth: async () => ({ isAuthenticated: true }),
+          publish: async (): Promise<SyncResult> => {
+            if (runtime.accountId === 'acct-exp') {
+              expCalls++
+              return {
+                platform,
+                success: false,
+                error: 'Request failed with status code 401',
+                timestamp: Date.now(),
+              }
+            }
+            okCalls++
+            return {
+              platform,
+              success: true,
+              postId: 'ok-3',
+              draftOnly: true,
+              timestamp: Date.now(),
+            }
+          },
+        }) as PlatformAdapter,
+    })
+
+    const summary = await dispatcher.execute({
+      studioHome: tmpDir,
+      batchId: 'batch-expired',
+      plan,
+      sleepImpl: async () => undefined,
+    })
+
+    expect(expCalls).toBe(1)
+    expect(okCalls).toBe(1)
+    expect(summary.failed).toBe(1)
+    expect(summary.skipped).toBe(1)
+    expect(summary.synced).toBe(1)
+
+    const riskStore = new RiskControlStore(tmpDir)
+    expect((await riskStore.getAccountState('acct-exp')).status).toBe('expired')
+
+    const manifest = await readManifest(manifestPath)
+    const d1 = manifest.dispatches.find((d) => d.articleId === 'art-1')
+    const d2 = manifest.dispatches.find((d) => d.articleId === 'art-2')
+    const d3 = manifest.dispatches.find((d) => d.articleId === 'art-3')
+    expect(d1?.status).toBe('failed')
+    expect(d1?.attempts).toBe(1)
+    expect(d2?.status).toBe('skipped')
+    expect(d3?.status).toBe('synced')
+  })
+
+  it('10. classifyRiskSignal recognizes status 429, status code 403/401, 429 Too Many Requests, and rate limit strings without explicit httpStatus', () => {
+    expect(classifyRiskSignal(new Error('Upstream returned status 429')).isRiskControl).toBe(true)
+    expect(classifyRiskSignal(new Error('Request failed with status code 403')).isRiskControl).toBe(true)
+    expect(classifyRiskSignal(new Error('429 Too Many Requests')).isRiskControl).toBe(true)
+    expect(classifyRiskSignal(new Error('API rate limit exceeded')).isRiskControl).toBe(true)
+    expect(classifyRiskSignal(new Error('too many requests, slow down')).isRiskControl).toBe(true)
+    expect(classifyRiskSignal(new Error('Request failed with status code 401'))).toMatchObject({
+      isAuthExpired: true,
+      isRiskControl: false,
+    })
+  })
+
+  it('11. acquireAccountLock protects fresh 0-byte lock file within grace window (TOCTOU guard) and reclaims old corrupted lock file', async () => {
+    const riskStore = new RiskControlStore(tmpDir)
+    const lockPath = path.join(tmpDir, 'state', 'locks', 'acct-toctou.lock')
+
+    // Simulate a concurrent creator that just opened the lock file (0 bytes, fresh mtime)
+    await fs.writeFile(lockPath, '', 'utf8')
+
+    // Within grace window (default 2000ms), acquireAccountLock must NOT unlink/steal it
+    await expect(
+      riskStore.acquireAccountLock('acct-toctou', {
+        timeoutMs: 60,
+        pollIntervalMs: 15,
+        corruptLockGraceMs: 2000,
+      }),
+    ).rejects.toThrow(/lock/i)
+
+    // File must still exist (not stolen)
+    await expect(fs.stat(lockPath)).resolves.toBeDefined()
+
+    // Backdate mtime beyond grace window -> now treated as truly corrupted/abandoned and reclaimed
+    const oldTime = new Date(Date.now() - 5000)
+    await fs.utimes(lockPath, oldTime, oldTime)
+
+    const release = await riskStore.acquireAccountLock('acct-toctou', {
+      corruptLockGraceMs: 2000,
+    })
+    const lockData = JSON.parse(await fs.readFile(lockPath, 'utf8')) as { pid: number }
+    expect(lockData.pid).toBe(process.pid)
+    await release()
+  })
 })

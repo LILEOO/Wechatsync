@@ -141,8 +141,10 @@ export class BatchDispatcher {
     }
 
     const pausedAccounts = new Set<string>()
+    const expiredAccounts = new Set<string>()
     let synced = 0
     let failed = 0
+    let skippedExpired = 0
     let skippedRiskControl = 0
     let cancelled = 0
     let completed = 0
@@ -275,9 +277,13 @@ export class BatchDispatcher {
           continue
         }
 
+        const storedState =
+          pausedAccounts.has(task.accountId) || expiredAccounts.has(task.accountId)
+            ? null
+            : await riskStore.getAccountState(task.accountId)
+
         const isPaused =
-          pausedAccounts.has(task.accountId) ||
-          (await riskStore.getAccountState(task.accountId)).status === 'paused_risk_control'
+          pausedAccounts.has(task.accountId) || storedState?.status === 'paused_risk_control'
 
         if (isPaused) {
           pausedAccounts.add(task.accountId)
@@ -294,6 +300,29 @@ export class BatchDispatcher {
           }
           await persistDispatchEntry(entry)
           skippedRiskControl++
+          completed++
+          await emitProgress(task, entry)
+          continue
+        }
+
+        const isExpired =
+          expiredAccounts.has(task.accountId) || storedState?.status === 'expired'
+
+        if (isExpired) {
+          expiredAccounts.add(task.accountId)
+          const entry: ManifestDispatchEntry = {
+            dispatchId: task.dispatchId,
+            articleId: task.articleId,
+            accountId: task.accountId,
+            platform: task.platform,
+            status: 'skipped',
+            attempts: 0,
+            contentHash: task.contentHash,
+            completedAt: new Date().toISOString(),
+            error: `Account "${task.accountId}" credentials expired`,
+          }
+          await persistDispatchEntry(entry)
+          skippedExpired++
           completed++
           await emitProgress(task, entry)
           continue
@@ -397,6 +426,7 @@ export class BatchDispatcher {
 
               if (signal.isAuthExpired) {
                 await riskStore.markExpired(task.accountId, signal.reason)
+                expiredAccounts.add(task.accountId)
                 finalEntry = {
                   dispatchId: task.dispatchId,
                   articleId: task.articleId,
@@ -453,6 +483,7 @@ export class BatchDispatcher {
 
               if (signal.isAuthExpired) {
                 await riskStore.markExpired(task.accountId, signal.reason)
+                expiredAccounts.add(task.accountId)
                 finalEntry = {
                   dispatchId: task.dispatchId,
                   articleId: task.articleId,
@@ -519,7 +550,7 @@ export class BatchDispatcher {
       total,
       synced,
       failed,
-      skipped: plan.skipped.length,
+      skipped: plan.skipped.length + skippedExpired,
       skippedRiskControl,
       cancelled,
       pausedAccounts: Array.from(pausedAccounts),
