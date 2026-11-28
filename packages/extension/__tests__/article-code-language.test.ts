@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createRequire } from 'node:module'
 import { resolve } from 'node:path'
-import { pathToFileURL } from 'node:url'
 import { extractArticle } from '../src/lib/reader'
 import { preprocessContentDOM, preprocessForPlatform } from '../src/lib/content-processor'
 
@@ -20,7 +19,7 @@ vi.mock('../src/lib/logger', () => ({
 
 const requireCore = createRequire(resolve(__dirname, '../../core/package.json'))
 const workerEntry = resolve(requireCore.resolve('linkedom/package.json'), '../worker.js')
-const { parseHTML } = await import(pathToFileURL(workerEntry).href)
+const { parseHTML } = await import(workerEntry)
 
 describe('文章提取到平台预处理的代码语言保真', () => {
   beforeEach(() => {
